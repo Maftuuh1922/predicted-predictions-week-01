@@ -39,8 +39,12 @@ const CONFIG = {
   trancheSpacingMs: 90_000,
   momPosFrac: Number(process.env.MOM_POS_FRAC || '0.06'),
   maxCarryPositions: Number(process.env.MAX_CARRY_POSITIONS || '8'),
-  maxMomPositions: Number(process.env.MAX_MOM_POSITIONS || '3'),
-  minOrderUsd: Number(process.env.MIN_ORDER_USD || '250'),
+  maxMomPositions: 0, // momentum sleeve disabled: avoid churn/slippage
+  minOrderUsd: Number(process.env.MIN_ORDER_USD || '10'),
+  // Small tag/add orders: never walk past the best ask (thin books marked us at the depth-walk price)
+  smallOrderUsd: Number(process.env.SMALL_ORDER_USD || '15'),
+  maxAddedExposureFrac: Number(process.env.MAX_ADDED_EXPOSURE_FRAC || '0.03'),
+  collapseBid: 0.40,
   // Exit rules (sized for imminent resolution carry + collapse protection)
   carryTakeProfitPct: 0.120,
   carryTrailTriggerPct: 0.050,
@@ -408,7 +412,8 @@ async function step(ctx) {
 
     let exitReason = null;
     // Hold near-certainty imminent contracts (e.g. resolving inside race window) to $1.00 settlement
-    const holdToSettle = isCarry && isImminent && markBid >= 0.80 && ret > sl;
+    // Hold every carry position to settlement/deadline unless the bid collapses: selling realises the depth-walk discount.
+    const holdToSettle = isCarry && markBid >= CONFIG.collapseBid;
 
     if (hoursToEnd > 60 * 24 && c) {
       exitReason = `long-dated-rotation (endsIn=${(hoursToEnd / 24).toFixed(0)}d > 60d)`;
@@ -474,6 +479,12 @@ async function step(ctx) {
   let availableExposure = Math.max(0, equity * CONFIG.maxTotalExposureFrac - totalMarketValue);
   let availableCash = Math.max(0, cash - equity * 0.10);
   let ordersThisTick = 0;
+  // Budget for new buys after this fix: at most +3% of equity beyond exposure at fix time.
+  if (!ctx.state.fixBaseExposure) {
+    ctx.state.fixBaseExposure = totalMarketValue;
+    saveState(ctx.state);
+  }
+  let addedBudget = Math.max(0, ctx.state.fixBaseExposure + equity * CONFIG.maxAddedExposureFrac - totalMarketValue);
 
   const themeExposure = new Map();
   for (const [sym, pos] of positions.entries()) {
@@ -488,7 +499,7 @@ async function step(ctx) {
     const c = ctx.universe.get(sym);
     const book = c ? books.get(c.token) : null;
     if (!pm || pm.sleeve !== 'carry' || !c || !book) continue;
-    if ((pm.tranches || 1) >= CONFIG.carryTranches) continue;
+    // tranche count no longer limits small adds; exposure budget does
     if (now - (pm.lastTrancheAt || pm.enteredAt || 0) < CONFIG.trancheSpacingMs) continue;
     if (!c.tradable || c.closeOnly) continue;
     const hoursToEnd = (c.endsAt - now) / HOUR_MS;
@@ -501,12 +512,13 @@ async function step(ctx) {
     const carryRoom = equity * CONFIG.maxCarryExposureFrac - carryValue;
     const maxForPos = equity * CONFIG.carryTargetFrac * sizeMult - pos.marketValue;
     const trancheUsd = Math.min(
-      (equity * CONFIG.carryTargetFrac * sizeMult) / CONFIG.carryTranches,
-      maxForPos,
+      CONFIG.smallOrderUsd,
       carryRoom,
       availableExposure,
       availableCash,
+      addedBudget,
     );
+    if (book.askDepth3 < trancheUsd * 4) continue;
     if (trancheUsd < CONFIG.minOrderUsd || trancheUsd / book.ask < c.minQty) continue;
 
     try {
@@ -522,6 +534,7 @@ async function step(ctx) {
       availableExposure -= trancheUsd;
       availableCash -= trancheUsd;
       themeExposure.set(th, (themeExposure.get(th) || 0) + trancheUsd);
+      addedBudget -= trancheUsd;
       ordersThisTick += 1;
     } catch (e) {
       log(`warn: carry tranche failed for ${sym}: ${e.message}`);
@@ -568,12 +581,14 @@ async function step(ctx) {
     if (thRoom < CONFIG.minOrderUsd) continue;
 
     const trancheUsd = Math.min(
-      (equity * CONFIG.carryTargetFrac * sizeMult) / CONFIG.carryTranches,
+      CONFIG.smallOrderUsd,
       carryRoom,
       availableExposure,
       availableCash,
       thRoom,
+      addedBudget,
     );
+    if (cand.book.askDepth3 < trancheUsd * 4) continue;
     if (trancheUsd < CONFIG.minOrderUsd || trancheUsd / cand.book.ask < cand.c.minQty) continue;
 
     try {
@@ -597,6 +612,7 @@ async function step(ctx) {
       availableExposure -= trancheUsd;
       availableCash -= trancheUsd;
       themeExposure.set(th, (themeExposure.get(th) || 0) + trancheUsd);
+      addedBudget -= trancheUsd;
       ordersThisTick += 1;
     } catch (e) {
       log(`warn: carry buy failed for ${cand.c.symbol}: ${e.message}`);
