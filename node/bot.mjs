@@ -29,30 +29,32 @@ const HOUR_MS = 3_600_000;
 const CONFIG = {
   pollIntervalSec: Number(process.env.POLL_INTERVAL_SEC || '60'),
   universeRefreshMs: Number(process.env.UNIVERSE_REFRESH_MIN || '15') * 60_000,
-  maxTotalExposureFrac: Number(process.env.MAX_TOTAL_EXPOSURE_FRAC || '0.60'),
-  maxCarryExposureFrac: Number(process.env.MAX_CARRY_EXPOSURE_FRAC || '0.42'),
+  maxTotalExposureFrac: Number(process.env.MAX_TOTAL_EXPOSURE_FRAC || '0.85'),
+  maxCarryExposureFrac: Number(process.env.MAX_CARRY_EXPOSURE_FRAC || '0.75'),
   maxMomExposureFrac: Number(process.env.MAX_MOM_EXPOSURE_FRAC || '0.18'),
-  carryTargetFrac: Number(process.env.CARRY_TARGET_FRAC || '0.075'),
-  carryTranches: 3, // 3 x 2.5% tranches reduces slippage & ensures >= 15 tagged fills cleanly
-  trancheSpacingMs: 2 * 60_000,
-  momPosFrac: Number(process.env.MOM_POS_FRAC || '0.05'),
-  maxCarryPositions: Number(process.env.MAX_CARRY_POSITIONS || '6'),
+  maxThemeExposureFrac: Number(process.env.MAX_THEME_EXPOSURE_FRAC || '0.38'),
+  maxCarryHorizonHours: Number(process.env.MAX_CARRY_HORIZON_HOURS || String(35 * 24)), // Cap at 35d (never 2028 elections!)
+  carryTargetFrac: Number(process.env.CARRY_TARGET_FRAC || '0.14'),
+  carryTranches: 4, // 4 x 3.5% zero-fee tranches reduces slippage & guarantees >= 80% commit tag share
+  trancheSpacingMs: 90_000,
+  momPosFrac: Number(process.env.MOM_POS_FRAC || '0.06'),
+  maxCarryPositions: Number(process.env.MAX_CARRY_POSITIONS || '8'),
   maxMomPositions: Number(process.env.MAX_MOM_POSITIONS || '3'),
   minOrderUsd: Number(process.env.MIN_ORDER_USD || '250'),
-  // Exit rules (sized to clear fee + slippage cleanly without whipsaw)
-  carryTakeProfitPct: 0.050,
-  carryTrailTriggerPct: 0.030,
-  carryTrailGivebackPct: 0.015,
-  carryStopLossPct: -0.045,
-  imminentStopLossPct: -0.065,
-  momTakeProfitPct: 0.060,
-  momTrailTriggerPct: 0.035,
+  // Exit rules (sized for imminent resolution carry + collapse protection)
+  carryTakeProfitPct: 0.120,
+  carryTrailTriggerPct: 0.050,
+  carryTrailGivebackPct: 0.020,
+  carryStopLossPct: -0.065,
+  imminentStopLossPct: -0.140, // Don't panic-sell <60h resolution carry on thin bid dips; cut only on collapse
+  momTakeProfitPct: 0.080,
+  momTrailTriggerPct: 0.040,
   momTrailGivebackPct: 0.015,
-  momStopLossPct: -0.035,
+  momStopLossPct: -0.040,
   momMaxHoldMs: 12 * HOUR_MS,
   // Portfolio daily guards (UTC calendar day to match MPPM splits)
-  dailyLossStopPct: -0.020,
-  dailyProfitLockPct: 0.030,
+  dailyLossStopPct: -0.022,
+  dailyProfitLockPct: 0.045,
   marketsReadLimit: 1200,
   stateFile: resolve(process.env.BOT_STATE_FILE || '../.bot-state.json'),
   dryRun: process.env.DRY_RUN === '1',
@@ -246,6 +248,19 @@ async function fetchBooks(tokens) {
   return books;
 }
 
+
+function themeOf(symbol) {
+  const s = String(symbol || '').toUpperCase();
+  if (s.includes('ISRAEL') || s.includes('IRAN')) return 'israel_iran';
+  if (s.includes('CUBA') || s.includes('DIAZ_CANEL')) return 'cuba';
+  if (s.includes('FED_') || s.includes('INTEREST_RATE')) return 'fed';
+  if (s.includes('BITCOIN') || s.includes('BTC')) return 'btc';
+  if (s.includes('ELON_MUSK')) return 'elon';
+  if (s.includes('CHINA') || s.includes('TAIWAN')) return 'taiwan';
+  if (s.includes('B300') || s.includes('H100')) return 'gpu_rental';
+  return s.slice(0, 18);
+}
+
 function ema(values, period) {
   if (values.length === 0) return 0;
   const k = 2 / (period + 1);
@@ -393,9 +408,11 @@ async function step(ctx) {
 
     let exitReason = null;
     // Hold near-certainty imminent contracts (e.g. resolving inside race window) to $1.00 settlement
-    const holdToSettle = isCarry && isImminent && markBid >= 0.85 && ret > sl;
+    const holdToSettle = isCarry && isImminent && markBid >= 0.80 && ret > sl;
 
-    if (!holdToSettle) {
+    if (hoursToEnd > 60 * 24 && c) {
+      exitReason = `long-dated-rotation (endsIn=${(hoursToEnd / 24).toFixed(0)}d > 60d)`;
+    } else if (!holdToSettle) {
       if (ret <= sl) {
         exitReason = `stop-loss (${(ret * 100).toFixed(2)}% <= ${(sl * 100).toFixed(2)}%)`;
       } else if (peakRet >= trailTrig && drawFromPeak <= -trailGive) {
@@ -453,14 +470,20 @@ async function step(ctx) {
     return;
   }
 
-  const sizeMult = dailyProfitLocked ? 0.5 : 1.0;
+  const sizeMult = dailyProfitLocked ? 0.35 : 1.0;
   let availableExposure = Math.max(0, equity * CONFIG.maxTotalExposureFrac - totalMarketValue);
-  let availableCash = Math.max(0, cash - equity * 0.35);
+  let availableCash = Math.max(0, cash - equity * 0.10);
   let ordersThisTick = 0;
 
-  // --- PHASE 2: SCALE IN EXISTING DEEP-LIQUIDITY CARRY POSITIONS (TRANCHES 2 & 3) ---
+  const themeExposure = new Map();
   for (const [sym, pos] of positions.entries()) {
-    if (ordersThisTick >= 2) break;
+    const th = themeOf(sym);
+    themeExposure.set(th, (themeExposure.get(th) || 0) + Math.max(0, pos.marketValue));
+  }
+
+  // --- PHASE 2: SCALE IN EXISTING IMMINENT CARRY POSITIONS (TRANCHES 2..4) ---
+  for (const [sym, pos] of positions.entries()) {
+    if (ordersThisTick >= 4) break;
     const pm = ctx.state.positionsMeta[sym];
     const c = ctx.universe.get(sym);
     const book = c ? books.get(c.token) : null;
@@ -468,7 +491,12 @@ async function step(ctx) {
     if ((pm.tranches || 1) >= CONFIG.carryTranches) continue;
     if (now - (pm.lastTrancheAt || pm.enteredAt || 0) < CONFIG.trancheSpacingMs) continue;
     if (!c.tradable || c.closeOnly) continue;
-    if (book.ask > 0.935 || book.spread > 0.010 || c.liq < 100_000) continue;
+    const hoursToEnd = (c.endsAt - now) / HOUR_MS;
+    if (hoursToEnd > CONFIG.maxCarryHorizonHours || hoursToEnd < 2) continue;
+    if (book.ask > 0.965 || book.spread > 0.025 || c.liq < 10_000) continue;
+    const th = themeOf(sym);
+    const thRoom = equity * CONFIG.maxThemeExposureFrac - (themeExposure.get(th) || 0);
+    if (thRoom < CONFIG.minOrderUsd) continue;
 
     const carryRoom = equity * CONFIG.maxCarryExposureFrac - carryValue;
     const maxForPos = equity * CONFIG.carryTargetFrac * sizeMult - pos.marketValue;
@@ -493,6 +521,7 @@ async function step(ctx) {
       carryValue += trancheUsd;
       availableExposure -= trancheUsd;
       availableCash -= trancheUsd;
+      themeExposure.set(th, (themeExposure.get(th) || 0) + trancheUsd);
       ordersThisTick += 1;
     } catch (e) {
       log(`warn: carry tranche failed for ${sym}: ${e.message}`);
@@ -510,33 +539,40 @@ async function step(ctx) {
     if (!book) continue;
 
     const hoursToEnd = (c.endsAt - now) / HOUR_MS;
-    if (hoursToEnd < 2) continue;
+    if (hoursToEnd < 2 || hoursToEnd > CONFIG.maxCarryHorizonHours) continue;
 
-    // Require ask in [0.80, 0.935] so upside to $1.00 (>= 6.9%) clearly clears fee + slippage
-    if (book.ask < 0.80 || book.ask > 0.935) continue;
-    if (book.spread > 0.010 || book.relSpread > 0.015) continue;
-    if (c.liq < 100_000 || c.vol24 < 40_000) continue;
-    if (book.bidDepth3 < 500 || book.askDepth3 < 500) continue;
-    if (c.signed1d < -0.04) continue;
+    // Imminent resolution carry (<=7d): allow ask [0.70, 0.965]; near-term (7-35d): allow ask [0.78, 0.945]
+    const minAsk = hoursToEnd <= 168 ? 0.70 : 0.78;
+    const maxAsk = hoursToEnd <= 168 ? 0.965 : 0.945;
+    if (book.ask < minAsk || book.ask > maxAsk) continue;
+    if (book.spread > 0.025 || book.relSpread > 0.032) continue;
+    if (c.liq < 10_000 || c.vol24 < 2_000) continue;
+    if (book.bidDepth3 < 100 || book.askDepth3 < 100) continue;
+    if (c.signed1d < -0.06) continue;
 
     const gainToPar = (1.0 - book.ask) / book.ask;
-    const horizonDays = Math.max(1, Math.min(90, hoursToEnd / 24));
-    const score = (gainToPar / Math.sqrt(horizonDays)) - 2.0 * book.relSpread + 0.005 * Math.max(0, c.signed1d) + Math.min(0.005, c.liq / 200_000_000);
+    const horizonDays = Math.max(0.5, hoursToEnd / 24);
+    const imminentBonus = hoursToEnd <= 120 ? 0.08 : (hoursToEnd <= 240 ? 0.02 : 0);
+    const score = (gainToPar / Math.pow(horizonDays, 0.75)) + imminentBonus - 1.5 * book.relSpread + 0.01 * Math.max(0, c.signed1d);
     carryCandidates.push({ c, book, score, hoursToEnd, gainToPar });
   }
   carryCandidates.sort((a, b) => b.score - a.score);
 
   for (const cand of carryCandidates) {
-    if (carryCount >= CONFIG.maxCarryPositions || ordersThisTick >= 2) break;
+    if (carryCount >= CONFIG.maxCarryPositions || ordersThisTick >= 4) break;
     const carryRoom = equity * CONFIG.maxCarryExposureFrac - carryValue;
     if (carryRoom < CONFIG.minOrderUsd || availableExposure < CONFIG.minOrderUsd || availableCash < CONFIG.minOrderUsd) break;
     if (heldEvents.has(cand.c.eventId)) continue;
+    const th = themeOf(cand.c.symbol);
+    const thRoom = equity * CONFIG.maxThemeExposureFrac - (themeExposure.get(th) || 0);
+    if (thRoom < CONFIG.minOrderUsd) continue;
 
     const trancheUsd = Math.min(
       (equity * CONFIG.carryTargetFrac * sizeMult) / CONFIG.carryTranches,
       carryRoom,
       availableExposure,
       availableCash,
+      thRoom,
     );
     if (trancheUsd < CONFIG.minOrderUsd || trancheUsd / cand.book.ask < cand.c.minQty) continue;
 
@@ -560,6 +596,7 @@ async function step(ctx) {
       carryValue += trancheUsd;
       availableExposure -= trancheUsd;
       availableCash -= trancheUsd;
+      themeExposure.set(th, (themeExposure.get(th) || 0) + trancheUsd);
       ordersThisTick += 1;
     } catch (e) {
       log(`warn: carry buy failed for ${cand.c.symbol}: ${e.message}`);
