@@ -1,0 +1,7 @@
+.env
+.env.*
+.bot-state.json
+agent.json
+avatar.png
+*.log
+node_modules/
